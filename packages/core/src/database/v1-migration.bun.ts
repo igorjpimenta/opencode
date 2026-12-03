@@ -647,6 +647,9 @@ export function run(
                   set: { value: { phase: "sessions", cursor: nextID.id }, time_updated: Date.now() },
                 })
                 .run()
+              // An already-imported session is canonical. Copying over it would delete the V2 messages
+              // written since the first import and replace them with the older V1 set.
+              if (nextID.imported) return
               if (projectID !== nextID.project_id)
                 yield* Effect.logWarning("Reassigned V1 session with missing project", {
                   sessionID: nextID.id,
@@ -681,7 +684,13 @@ export function run(
                     id, ${owner?.project.id ?? projectID}, workspace_id, parent_id, slug, ${directory}, ${owner?.path ?? nextID.path}, title, version, share_url,
                     summary_additions, summary_deletions, summary_files, summary_diffs, metadata, cost,
                     tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
-                    revert, NULL, agent, model, time_created, time_updated, time_compacting, time_archived
+                    revert,
+                    (SELECT json_group_array(json_object(
+                       'action', json_extract(value, '$.permission'),
+                       'resource', coalesce(json_extract(value, '$.pattern'), '*'),
+                       'effect', json_extract(value, '$.action')))
+                     FROM json_each(session.permission)),
+                    agent, model, time_created, time_updated, time_compacting, time_archived
                   FROM session
                   WHERE id = ${nextID.id}
                 `)
