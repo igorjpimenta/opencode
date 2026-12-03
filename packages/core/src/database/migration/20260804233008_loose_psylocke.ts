@@ -26,6 +26,20 @@ const migration: DatabaseMigration.Migration = {
         yield* tx.run(`DROP INDEX IF EXISTS \`session_parent_idx\`;`)
         yield* tx.run(`DROP INDEX IF EXISTS \`session_time_suspended_idx\`;`)
         yield* tx.run(`ALTER TABLE \`session\` RENAME TO \`session_v2\`;`)
+        // The rename carries V1's { permission, pattern, action } rules into a column V2 decodes as
+        // { action, resource, effect }. Map them now, so the rows are valid the moment the table exists.
+        yield* tx.run(`
+          UPDATE \`session_v2\`
+          SET \`permission\` = (
+            SELECT json_group_array(json_object(
+              'action', json_extract(value, '$.permission'),
+              'resource', coalesce(json_extract(value, '$.pattern'), '*'),
+              'effect', json_extract(value, '$.action')))
+            FROM json_each(\`session_v2\`.\`permission\`)
+          )
+          WHERE json_valid(\`permission\`)
+            AND json_extract(\`permission\`, '$[0].permission') IS NOT NULL;
+        `)
         yield* tx.run(`CREATE INDEX \`session_v2_project_idx\` ON \`session_v2\` (\`project_id\`);`)
         yield* tx.run(`CREATE INDEX \`session_v2_workspace_idx\` ON \`session_v2\` (\`workspace_id\`);`)
         yield* tx.run(`CREATE INDEX \`session_v2_parent_idx\` ON \`session_v2\` (\`parent_id\`);`)

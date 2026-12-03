@@ -1,4 +1,5 @@
 import { DateTime, Schema } from "effect"
+import type { Permission } from "@opencode/schema/permission"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { AbsolutePath, RelativePath } from "../schema.js"
@@ -9,6 +10,21 @@ import { PersistedRevert } from "@opencode/schema/session-revert"
 import { Money } from "@opencode/schema/money"
 
 const decodeRevert = Schema.decodeUnknownSync(PersistedRevert)
+
+type LegacyRule = { readonly permission: string; readonly pattern: string; readonly action: Permission.Effect }
+
+const isLegacyRule = (rule: Permission.Rule | LegacyRule): rule is LegacyRule => "permission" in rule
+
+/**
+ * Rows imported from V1 can still carry { permission, pattern, action } until the repair migration runs.
+ * Normalize at the read boundary so one legacy row cannot fail Session.Info decoding for the whole list.
+ */
+function permissions(value: Permission.Ruleset | null): Permission.Ruleset | undefined {
+  if (!value) return undefined
+  return value.map((rule) =>
+    isLegacyRule(rule) ? { action: rule.permission, resource: rule.pattern, effect: rule.action } : rule,
+  )
+}
 
 export function fromRow(row: typeof SessionTable.$inferSelect): SessionSchema.Info {
   return SessionSchema.Info.make({
@@ -47,7 +63,7 @@ export function fromRow(row: typeof SessionTable.$inferSelect): SessionSchema.In
     },
     subpath: row.path ? RelativePath.make(row.path) : undefined,
     metadata: SessionCwdStore.readStored(row.metadata).metadata,
-    permissions: row.permission ?? undefined,
+    permissions: permissions(row.permission),
     revert: row.revert ? decodeRevert(row.revert) : undefined,
     outcome: row.idle_outcome ?? undefined,
     time: {

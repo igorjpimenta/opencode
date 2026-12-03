@@ -27,6 +27,7 @@ import scheduleChecksMigration from "@opencode/core/database/migration/202610291
 import automationMigration from "@opencode/core/database/migration/20261116043204_automation"
 import automationEventPosition from "@opencode/core/database/migration/20261116181958_automation_event_position"
 import automationActiveIndex from "@opencode/core/database/migration/20261116213417_automation_active_index"
+import restoreV1SessionPermissions from "@opencode/core/database/migration/20261203120000_restore_v1_session_permissions"
 import { Global } from "@opencode/util/global"
 
 const run = <A, E>(
@@ -338,7 +339,8 @@ describe("DatabaseMigration", () => {
             project_id text NOT NULL REFERENCES project(id) ON DELETE CASCADE,
             workspace_id text,
             parent_id text,
-            time_suspended integer
+            time_suspended integer,
+            permission text
           )
         `)
         yield* db.run(sql`CREATE INDEX session_project_idx ON session (project_id)`)
@@ -375,7 +377,7 @@ describe("DatabaseMigration", () => {
         yield* db.run(sql`CREATE TABLE data_migration (name text PRIMARY KEY)`)
         yield* db.run(sql`INSERT INTO project VALUES ('project')`)
         yield* db.run(sql`INSERT INTO project_directory VALUES ('project', '/repo', 'main', NULL, 1)`)
-        yield* db.run(sql`INSERT INTO session VALUES ('session', 'project', NULL, NULL, NULL)`)
+        yield* db.run(sql`INSERT INTO session VALUES ('session', 'project', NULL, NULL, NULL, NULL)`)
         yield* db.run(sql`INSERT INTO session_message VALUES ('message', 'session', '{"text":"preserved"}')`)
         yield* db.run(sql`INSERT INTO session_pending VALUES ('pending', 'session')`)
         yield* db.run(sql`INSERT INTO event_sequence VALUES ('session', 41)`)
@@ -434,6 +436,80 @@ describe("DatabaseMigration", () => {
           name: "session",
         })
         expect(yield* db.get(sql`SELECT id FROM migration WHERE id = ${previousV2Migration.id}`)).toBeUndefined()
+      }),
+    )
+  })
+
+  test("maps legacy V1 permission rules during the rename", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* db.run(sql`CREATE TABLE migration (id text PRIMARY KEY, time_completed integer NOT NULL)`)
+        yield* db.run(sql`
+          INSERT INTO migration (id, time_completed)
+          VALUES ('20260730195856_optional_session_title', 1)
+        `)
+        yield* db.run(sql`CREATE TABLE project (id text PRIMARY KEY)`)
+        yield* db.run(sql`
+          CREATE TABLE session (
+            id text PRIMARY KEY,
+            project_id text NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            workspace_id text,
+            parent_id text,
+            time_suspended integer,
+            permission text
+          )
+        `)
+        yield* db.run(sql`CREATE INDEX session_project_idx ON session (project_id)`)
+        yield* db.run(sql`CREATE INDEX session_workspace_idx ON session (workspace_id)`)
+        yield* db.run(sql`CREATE INDEX session_parent_idx ON session (parent_id)`)
+        yield* db.run(
+          sql`CREATE INDEX session_time_suspended_idx ON session (time_suspended) WHERE "session"."time_suspended" IS NOT NULL`,
+        )
+        yield* db.run(sql`CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL)`)
+        yield* db.run(sql`CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL)`)
+        yield* db.run(sql`INSERT INTO session_message VALUES ('message', 'session')`)
+        yield* db.run(sql`
+          INSERT INTO session VALUES (
+            'session', 'project', NULL, NULL, NULL,
+            '[{"permission":"task","pattern":"*","action":"deny"}]'
+          )
+        `)
+
+        yield* DatabaseMigration.applyOnly(db, [previousV2Migration])
+
+        expect(yield* db.get(sql`SELECT permission FROM session_v2`)).toEqual({
+          permission: '[{"action":"task","resource":"*","effect":"deny"}]',
+        })
+      }),
+    )
+  })
+
+  test("restores session permissions from the V1 source", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* db.run(sql`CREATE TABLE migration (id text PRIMARY KEY, time_completed integer NOT NULL)`)
+        yield* db.run(sql`CREATE TABLE session (id text PRIMARY KEY, permission text)`)
+        yield* db.run(sql`CREATE TABLE session_v2 (id text PRIMARY KEY, permission text)`)
+        yield* db.run(
+          sql`INSERT INTO session VALUES ('cleared', '[{"permission":"task","pattern":"*","action":"deny"}]')`,
+        )
+        yield* db.run(sql`INSERT INTO session VALUES ('kept', '[{"permission":"task","pattern":"*","action":"deny"}]')`)
+        yield* db.run(sql`INSERT INTO session VALUES ('plain', NULL)`)
+        yield* db.run(sql`INSERT INTO session_v2 VALUES ('cleared', NULL)`)
+        yield* db.run(
+          sql`INSERT INTO session_v2 VALUES ('kept', '[{"action":"skill","resource":"browser","effect":"allow"}]')`,
+        )
+        yield* db.run(sql`INSERT INTO session_v2 VALUES ('plain', NULL)`)
+
+        yield* DatabaseMigration.applyOnly(db, [restoreV1SessionPermissions])
+
+        expect(yield* db.all(sql`SELECT id, permission FROM session_v2 ORDER BY id`)).toEqual([
+          { id: "cleared", permission: '[{"action":"task","resource":"*","effect":"deny"}]' },
+          { id: "kept", permission: '[{"action":"skill","resource":"browser","effect":"allow"}]' },
+          { id: "plain", permission: null },
+        ])
       }),
     )
   })
